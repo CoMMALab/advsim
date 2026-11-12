@@ -197,14 +197,19 @@ class PolicyTF(nn.Module):
         """(policy, value), or with `opp_action` (policy, value, extras) where
         extras['opp_action'] is the prediction's logits (`react` only)."""
         x, pred = self.encode(obs)
-        s = x[:, self.summary_at:self.summary_at + 1]
-        move_logits = self.move_head(torch.cat([x[:, 12:16], s.expand(-1, 4, -1)], -1)).squeeze(-1)
-        switch_logits = self.switch_head(torch.cat([x[:, :6], s.expand(-1, 6, -1)], -1)).squeeze(-1)
-        logits = torch.cat([move_logits, switch_logits, self.other(s[:, 0])], -1).float().masked_fill(~legal, -1e9)
-        dist, v = torch.distributions.Categorical(logits=logits), self.v(s[:, 0]).float().squeeze(-1)
+        logits = self.logits(x).masked_fill(~legal, -1e9)
+        dist, v = torch.distributions.Categorical(logits=logits), self.v(x[:, self.summary_at]).float().squeeze(-1)
         if not opp_action:
             return dist, v
         return dist, v, {'opp_action': pred}
+
+    def logits(self, x: torch.Tensor) -> torch.Tensor:
+        """[n, 12] fp32 from the final tokens, before the legal mask: pointer heads read each move or Pokemon
+        token with the summary."""
+        s = x[:, self.summary_at:self.summary_at + 1]
+        move_logits = self.move_head(torch.cat([x[:, 12:16], s.expand(-1, 4, -1)], -1)).squeeze(-1)
+        switch_logits = self.switch_head(torch.cat([x[:, :6], s.expand(-1, 6, -1)], -1)).squeeze(-1)
+        return torch.cat([move_logits, switch_logits, self.other(s[:, 0])], -1).float()
 
     def value(self, obs: torch.Tensor) -> torch.Tensor:
         return self.v(self.encode(obs)[0][:, self.summary_at]).float().squeeze(-1)

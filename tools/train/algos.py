@@ -72,12 +72,18 @@ class Algo:
         for c0 in range(0, len(idx), micro):
             i = idx[c0:c0 + micro]
             with amp():
-                if args.opp_action:
+                aux_keys = getattr(net, 'AUX_KEYS', None)  # a network with its own auxiliary loss
+                if aux_keys is not None:
+                    dist, v, extras = net(batch['obs'][i], batch['legal'][i], opp_action=True,
+                                          aux={k: batch[k][i] for k in aux_keys})
+                elif args.opp_action:
                     dist, v, extras = net(batch['obs'][i], batch['legal'][i], opp_action=True)
                 else:
                     dist, v = net(batch['obs'][i], batch['legal'][i])
             pg = self.policy_loss(dist, batch, adv, i)
             vf = ((v - ret[i]) ** 2).mean() if self.value_loss else 0.0
+            if aux_keys is not None:
+                vf = vf + 2 * extras['aux']  # 0.5 * vf below: the auxiliary loss at weight 1
             if args.opp_action:
                 vf = vf + args.opp_action * foe_action_loss(extras['opp_action'], batch['foe_act'][i])
             ent = dist.entropy().mean()

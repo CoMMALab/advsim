@@ -11,6 +11,7 @@ import torch.nn as nn
 import warp as wp
 
 from advsim import players
+from advsim.history import History
 from advsim.engine import kernels, obs_layout
 from advsim.env import Gen3Env
 from advsim.players import BASELINES, Baselines
@@ -133,6 +134,7 @@ class Evaluator:
         players.mirror_couples(env, G)
         mine = torch.arange(G, device=dev) % 2  # the learner is p1 in even games, p2 in odd
         result = wp.to_torch(env.arrays['result'])
+        hists = [History(G, p.HISTORY, dev) if getattr(p, 'HISTORY', 0) else None for p in (net, opponent)]
         for tick in range(max_decisions):
             live = torch.nonzero(result == 0).squeeze(-1)
             if not len(live):
@@ -140,12 +142,13 @@ class Evaluator:
             wp.launch(kernels.legal_mask, dim=(G, 2), device=dev, inputs=[env.state, env.dex, self.legal])
             wp.launch(kernels.obs, dim=(G, 2), device=dev, inputs=[env.state, env.dex, self.obs])
             legal, obs = wp.to_torch(self.legal), wp.to_torch(self.obs)
+            seen = [h.update(obs) if h else obs for h in hists]
             g, s = live.repeat_interleave(2), torch.tensor([0, 1], device=dev).repeat(len(live))
             m = legal[g, s]
             acts = wp.to_torch(self.acts)
             acts[g, s] = torch.log2(m.clamp(min=1).float()).long().int()
             real = (m & (m - 1)) != 0
-            for who, player in ((s == mine[g], net), (s != mine[g], opponent)):
+            for who, player, view in ((s == mine[g], net, seen[0]), (s != mine[g], opponent, seen[1])):
                 sel = real & who
                 if not sel.any():
                     continue
@@ -154,7 +157,7 @@ class Evaluator:
                     a = self.baselines.act(gs, ss, torch.full_like(gs, BASELINES[player]), self.seed, tick)
                 else:
                     with self.amp():
-                        a = players.net_act(player, obs[gs, ss], legal[gs, ss])
+                        a = players.net_act(player, view[gs, ss], legal[gs, ss])
                 acts[gs, ss] = a.int()
             wp.launch(kernels.step_idx, dim=len(live), device=dev,
                       inputs=[env.state, env.dex, self.acts, self.log, wp.from_torch(live.int().contiguous())])

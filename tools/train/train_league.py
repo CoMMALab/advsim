@@ -41,6 +41,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / 'tools')]  # advsim, and league.py beside the tools
 
 from advsim import fileio, net as net_, players  # noqa: E402
+from advsim.history import History  # noqa: E402
 from advsim.env import Gen3Env  # noqa: E402
 from advsim.net import Policy, legal_bits  # noqa: E402
 from advsim.net_tf import PolicyTF, with_damage  # noqa: E402
@@ -49,6 +50,9 @@ from league import BASE, NAMES, SELF, Evaluator, League, Runner, learner_mask  #
 from league_targets import foe_action  # noqa: E402
 from algos import ALGOS, gae  # noqa: E402,F401
 import tb  # noqa: E402
+
+
+EXTRA = {'seq': 4, 'gnn': 5, 'opp': 6, 'mz': 7, 'moe': 8}  # --arch: net.EXTRA_ARCHS
 
 
 class Stopwatch:
@@ -96,7 +100,10 @@ def main(argv=None) -> None:
     ap.add_argument('--device', default='cuda:0')
     ap.add_argument('--save', default=None, help='the final network; with --checkpoint-every, also <stem>-<k>.npz')
     ap.add_argument('--checkpoint-every', type=int, default=0, help='save a numbered checkpoint every N iterations')
-    ap.add_argument('--arch', default='tf', choices=['mlp', 'v2', 'tf'])
+    ap.add_argument('--arch', default='tf', choices=['mlp', 'v2', 'tf', *EXTRA],
+                    help='seq, gnn, opp, mz, moe: the PolicyTF variants (advsim/net_<arch>.py)')
+    ap.add_argument('--history', type=int, default=8, help='seq, opp: frames in the window (the current one too)')
+    ap.add_argument('--experts', type=int, default=4, help='moe: experts per layer')
     ap.add_argument('--tf-layers', type=int, default=3, help='tf: transformer layers (--token-dim is the width)')
     ap.add_argument('--tf-heads', type=int, default=4, help='tf: attention heads')
     ap.add_argument('--tf-compact', action=argparse.BooleanOptionalAction, default=True,
@@ -121,7 +128,9 @@ def main(argv=None) -> None:
     ap.add_argument('--log-every', type=int, default=10, help='iterations between log lines')
     ap.add_argument('--tb', default=str(tb.RUNS), help="TensorBoard logdir; the run is the --save stem ('': off)")
     args = ap.parse_args(argv)
-    if args.arch != 'tf':  # the transformer's options
+    if args.arch in ('gnn', 'mz'):  # they do not react
+        args.opp_action = 0.0
+    if args.arch not in ('tf', *EXTRA):  # the transformer's options
         args.opp_action, args.damage = 0.0, False
     if args.iters is None:
         args.iters = 1 << 62 if args.minutes else 1000
@@ -148,6 +157,10 @@ def main(argv=None) -> None:
         if args.arch == 'tf':  # --opp-action makes it react to its own prediction
             net = PolicyTF(d=args.token_dim, layers=args.tf_layers, heads=args.tf_heads, react=bool(args.opp_action),
                            compact=args.tf_compact, damage=args.damage)
+        elif args.arch in EXTRA:
+            extra = {'seq': (args.history,), 'opp': (args.history,), 'moe': (args.experts,)}.get(args.arch, ())
+            net = net_.extra_arch(EXTRA[args.arch])(args.token_dim, args.tf_layers, args.tf_heads,
+                                                    bool(args.opp_action), args.tf_compact, args.damage, *extra)
         elif args.arch == 'v2':
             net = net_.PolicyV2(width=args.hidden, d=args.token_dim)
         else:
@@ -157,6 +170,8 @@ def main(argv=None) -> None:
     if args.compile:
         net = torch.compile(model, dynamic=True)
     runner = Runner(model, args.compile)
+    hist = History(B, model.HISTORY, dev) if getattr(model, 'HISTORY', 0) else None
+    aux_keys = getattr(model, 'AUX_KEYS', None)
     evaluator = Evaluator(args.eval_games, dev, args.eval_seed, amp) if args.eval_every else None
     ref_path = players.checkpoint(args.eval_ref)
     ref = net_.load(ref_path, dev) if evaluator and ref_path.exists() else None
@@ -181,16 +196,17 @@ def main(argv=None) -> None:
                 group['lr'] = args.lr * max(1 - done_frac, 0.05)
         if it and it % args.snapshot_every == 0:
             league.snapshot(model)
-        buf = {k: [] for k in ('obs', 'legal', 'act', 'logp', 'val', 'rew', 'done', 'trunc', 'mine', 'foe_act')}
+        buf = {k: [] for k in ('obs', 'legal', 'act', 'logp', 'val', 'rew', 'done', 'trunc', 'mine', 'foe_act',
+                               'foe_raw')}
         watch.lap()
         with torch.no_grad():
             for _ in range(T):
                 obs, mask = env.observe()
-                obs = obs.clone()
+                obs = (hist.update(obs) if hist else obs).clone()
                 legal = legal_bits(mask)
                 watch.lap('observe')
                 with amp():
-                    dist, val = net(obs.view(B * 2, -1), legal.view(B * 2, -1))
+                    dist, val = net(obs.reshape(B * 2, *obs.shape[2:]), legal.view(B * 2, -1))
                 act = dist.sample().view(B, 2)
                 logp = dist.log_prob(act.view(-1)).view(B, 2)
                 val = val.view(B, 2)
@@ -209,6 +225,8 @@ def main(argv=None) -> None:
                 mine = learner_mask(league.opp, league.side) & (legal.sum(-1) > 1)
                 if args.opp_action:
                     buf['foe_act'].append(foe_action(env, acts, legal))
+                if aux_keys:
+                    buf['foe_raw'].append(acts.flip(-1).clone())
                 env.step(acts)
                 watch.lap('env step')
                 r = env.reward.clone()
@@ -221,14 +239,19 @@ def main(argv=None) -> None:
                 league.draw(done | trunc)
                 watch.lap('bookkeeping')
             obs, mask = env.observe()
+            if hist:
+                obs = hist.update(obs)
             with amp():
-                _, last_val = net(obs.reshape(B * 2, -1), legal_bits(mask).view(B * 2, -1))
+                _, last_val = net(obs.reshape(B * 2, *obs.shape[2:]), legal_bits(mask).view(B * 2, -1))
         buf = {k: torch.stack(v) for k, v in buf.items() if v}
+        if aux_keys and 'next_obs' in aux_keys:  # the same slot's next decision, unless its game ended here
+            buf['next_obs'] = torch.cat([buf['obs'][1:], obs[None].clone()])
+            buf['next_live'] = ~(buf['done'] | buf['trunc'])[..., None].expand(-1, -1, 2)
         adv, ret, keep = algo.advantages(buf, last_val.view(B, 2))
 
         sel = (buf['mine'] & keep).reshape(-1)
         flat = {k: v.reshape(T * B * 2, *v.shape[3:])[sel] for k, v in buf.items()
-                if k in ('obs', 'legal', 'act', 'logp', 'foe_act')}
+                if k in ('obs', 'legal', 'act', 'logp', 'foe_act', 'foe_raw', 'next_obs', 'next_live')}
         a, r_ = adv.reshape(-1)[sel], ret.reshape(-1)[sel]
         a = (a - a.mean()) / (a.std() + 1e-8)
         n = a.shape[0]

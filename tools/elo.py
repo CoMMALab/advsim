@@ -130,6 +130,8 @@ def play(args, pairs: list[tuple[str, str]]) -> list[dict]:
     tags = {tag_of(n) for n in netted if n.startswith(('ppo', 'search-'))}
     nets = {tag: net_.load(players_.checkpoint(tag), dev) for tag in tags}
     rl = {n: policy_eval.load(n, dev) for n in netted if n.startswith(RL)}
+    from advsim.history import History
+    hists = {tag: History(G, net.HISTORY, dev) for tag, net in nets.items() if getattr(net, 'HISTORY', 0)}
     baselines = players_.Baselines(env)
 
     rng = np.random.default_rng(args.seed)
@@ -159,6 +161,10 @@ def play(args, pairs: list[tuple[str, str]]) -> list[dict]:
             choice[g_all[heur], s_all[heur]] = baselines.act(
                 t_(g_all[heur]), t_(s_all[heur]), t_(kind[who[heur]]), args.seed, tick).cpu().numpy()
         observed = False
+        if hists:  # a history network needs every frame, whoever is to move
+            wp.launch(kernels.obs, dim=(G, 2), device=dev, inputs=[env.state, env.dex, obs_buf])
+            observed = True
+            seen = {tag: h.update(wp.to_torch(obs_buf)[:G]) for tag, h in hists.items()}
         for n in netted:
             mine = todo & (who == idx[n])
             if n in searchers or not mine.any():
@@ -171,8 +177,9 @@ def play(args, pairs: list[tuple[str, str]]) -> list[dict]:
             player = rl[n] if n in rl else nets[tag_of(n)]
             if temperature_of(n) != 1.0:
                 player = net_.Tempered(player, temperature_of(n))
+            view = seen[tag_of(n)] if tag_of(n) in hists and n not in rl else wp.to_torch(obs_buf)
             choice[g_all[mine], s_all[mine]] = players_.net_act(
-                player, wp.to_torch(obs_buf)[gi, si], wp.to_torch(legal_buf)[gi, si]).cpu().numpy()
+                player, view[gi, si], wp.to_torch(legal_buf)[gi, si]).cpu().numpy()
         for n in searchers:
             mine = todo & (who == idx[n])
             if mine.any():

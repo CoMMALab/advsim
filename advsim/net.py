@@ -171,6 +171,17 @@ class Tempered(nn.Module):
         return self.net.value(obs)
 
 
+EXTRA_ARCHS = {4: 'net_seq.PolicySeq', 5: 'net_gnn.PolicyGNN', 6: 'net_opp.PolicyOpp', 7: 'net_mz.PolicyMZ',
+               8: 'net_moe.PolicyMoE'}
+
+
+def extra_arch(arch: int) -> type:
+    """The PolicyTF variants, imported late: they import this module's constants."""
+    import importlib
+    module, cls = EXTRA_ARCHS[arch].split('.')
+    return getattr(importlib.import_module(f'advsim.{module}'), cls)
+
+
 def save(net: nn.Module, path) -> None:
     arrays = {k: v.detach().float().cpu().numpy() for k, v in net.state_dict().items()}
     if hasattr(net, 'ARCH'):
@@ -193,6 +204,8 @@ def load(path, device) -> nn.Module:
         if len(config) > 6:
             raise ValueError(f'{path}: saved with PolicyTF options this version no longer has')
         net = PolicyTF(*config)
+    elif arch in EXTRA_ARCHS:
+        net = extra_arch(arch)(*[int(c) for c in arrays['config']])
     elif arch == PolicyV2.ARCH:
         net = PolicyV2(width=arrays['trunk.0.weight'].shape[0], d=arrays['mon_enc.0.weight'].shape[0])
     else:
