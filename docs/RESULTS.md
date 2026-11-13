@@ -148,6 +148,31 @@ width 96, 3 layers, reacting to its own prediction of the opponent's action
   was removed. The move order, auxiliary value heads and a memory token did
   nothing.
 
+### PolicyTF variants
+
+Five architectures on PolicyTF's tokens and heads (`--arch seq|gnn|opp|mz|moe`,
+`advsim/net_<arch>.py`), each 4 hours from scratch in the league with `--anneal`
+on one RTX A5000 (`tools/train/arch_queue.sh`), one seed, with a default
+PolicyTF control trained the same way (`arch_tf`). Rated by `elo.py --add
+ppo:arch_<name> --games 512` into the 18-player bracket (24 players, 141,312
+games; the refit moves the old players: `ppo:dmg46` 2198 to 2249).
+
+| Player | Iterations | vs `long` at 4 h | Elo [95%] |
+|---|---|---|---|
+| `ppo:arch_tf` (control) | 753 | 0.523 | 2049 [2033, 2064] |
+| `ppo:arch_opp` (FiLM by a GRU over the foe's last 8 frames) | 661 | 0.528 | 2043 [2028, 2059] |
+| `ppo:arch_seq` (7 past-turn tokens in attention) | 597 | 0.474 | 2030 [2013, 2045] |
+| `ppo:arch_mz` (latent dynamics, one-step lookahead) | 570 | 0.473 | 2007 [1992, 2023] |
+| `ppo:arch_moe` (4 experts, top-2) | 421 | 0.448 | 2000 [1984, 2016] |
+| `ppo:arch_gnn` (typed-edge message passing) | 483 | 0.344 | 1898 [1884, 1914] |
+
+None beats the control: opp and seq are within its interval, mz and moe
+40-50 below, the GNN 150 below. Every variant ran fewer iterations than the
+control in the same time, and the order follows the iteration count except
+the GNN, which is also worse per iteration. As before, at a fixed budget speed
+per iteration wins; history (seq, opp) costs little and might pay with longer
+training, which is not tested here.
+
 ### DQN and Double DQN
 
 `tools/train/train_dqn.py` (`--double` for Double DQN): the 2x512 MLP with a
