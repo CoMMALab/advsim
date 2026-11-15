@@ -173,6 +173,23 @@ the GNN, which is also worse per iteration. As before, at a fixed budget speed
 per iteration wins; history (seq, opp) costs little and might pay with longer
 training, which is not tested here.
 
+**Stage 2** (`STAGE=2 arch_queue.sh`: each warm-started from its stage 1 at
+`--lr 1e-4`, 4 hours more, annealed; 8 hours in all). Rated into the same
+bracket (36 players, 222,720 games; `ppo:dmg46` now 2271):
+
+| Player | vs `long`, 4 h / 8 h | Elo 8 h [95%] | Elo 4 h |
+|---|---|---|---|
+| `ppo:arch_tf_s2` (control) | 0.523 / 0.573 | 2087 [2073, 2104] | 2051 |
+| `ppo:arch_opp_s2` | 0.528 / 0.563 | 2087 [2072, 2104] | 2047 |
+| `ppo:arch_seq_s2` | 0.474 / 0.521 | 2070 [2056, 2085] | 2030 |
+| `ppo:arch_mz_s2` | 0.473 / 0.538 | 2055 [2040, 2071] | 2013 |
+| `ppo:arch_moe_s2` | 0.448 / 0.496 | 2037 [2021, 2053] | 1999 |
+| `ppo:arch_gnn_s2` | 0.344 / 0.366 | 1923 [1910, 1940] | 1898 |
+
+Every network gained 25-42 from the extra 4 hours, so the order is the
+stage-1 order: opp ties the control, seq is within reach, mz, moe and the
+GNN stay behind. Nothing has flattened.
+
 ### DQN and Double DQN
 
 `tools/train/train_dqn.py` (`--double` for Double DQN): the 2x512 MLP with a
