@@ -314,3 +314,25 @@ maxdamage: A2C 0.386, REINFORCE 0.165. Bracket: `elo.py --games 512`, 18 players
 
 PPO, the DQN family and discrete SAC are tied around maxdamage. A2C is about 90 below them, and both
 REINFORCE implementations land on the same rating.
+
+## Exploitability, 1-hour best response (2026-11-15)
+
+`tools/exploit.py run --target T --minutes 60 --lr 1e-4`: an exploiter starts from a copy of T (bots: from
+arch_tf_s2) and trains only against frozen T, then plays 2048 mirrored games (seed 11); exploitability is its
+score - 0.5, 95% bootstrap CI over mirrored pairs. GPUs 1 and 3, one run each.
+
+| Target | Exploitability | 95% CI |
+|---|---|---|
+| dmg46 | -0.032 | [-0.054, -0.013] |
+| arch_tf_s2 | -0.012 | [-0.029, +0.007] |
+| arch_mz_s2 | -0.012 | [-0.033, +0.008] |
+| arch_moe_s2 | -0.009 | [-0.030, +0.011] |
+| arch_gnn_s2 | -0.005 | [-0.023, +0.015] |
+| arch_seq_s2 | -0.003 | [-0.023, +0.018] |
+| arch_opp_s2 | +0.010 | [-0.011, +0.032] |
+| mlp | +0.083 | [+0.065, +0.102] |
+| maxdamage | +0.464 | [+0.456, +0.472] |
+
+At this budget the metric separates bots and the MLP but not the transformers: every one is within noise of 0,
+gnn (Elo 1923) included, and dmg46's exploiter ends below its starting copy. A lower bound only; ranking the
+transformers needs a stronger exploiter (longer, higher lr, or from scratch).
