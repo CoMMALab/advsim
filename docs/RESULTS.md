@@ -336,3 +336,22 @@ score - 0.5, 95% bootstrap CI over mirrored pairs. GPUs 1 and 3, one run each.
 At this budget the metric separates bots and the MLP but not the transformers: every one is within noise of 0,
 gnn (Elo 1923) included, and dmg46's exploiter ends below its starting copy. A lower bound only; ranking the
 transformers needs a stronger exploiter (longer, higher lr, or from scratch).
+
+## MARL variants against the PPO transformer control (2026-11-15)
+
+`tools/train/marl_queue.sh`: each variant on the control's protocol (arch_tf: 4 h from scratch, then 4 h
+warm at lr 1e-4, annealed), one seed, GPUs 1 and 3. Elo: `elo.py --add ppo:marl_<v>_s2 --games 512` into
+the 36-player bracket.
+
+| Variant | vs long, 4 h / 8 h | Elo at 8 h [95% CI] | decisions/s | iters, stage 1 |
+|---|---|---|---|---|
+| arch_tf (control) | 0.523 / 0.573 | 2093 [2078, 2110] | - | 753 |
+| mmd (`--algo mmd`, KL 0.05 to a magnet reset every 50 iters) | - / 0.562 | 2088 [2074, 2105] | 12.7k | 711 |
+| mappo (centralized critic on both sides' observations) | 0.481 / 0.533 | 2060 [2046, 2076] | 9.4k | 515 |
+| nfsp (eta 0.3; the average policy rated) | 0.244 / 0.369 | 1948 [1935, 1964] | 17k | 951 |
+| coma (joint-action Q, counterfactual advantage) | 0.027 / 0.035 | 1359 [1345, 1374] | 14k | 780 |
+
+None beats the control. MMD ties it; MAPPO trails by 33 (with 30% fewer iterations); NFSP's average policy
+lags its best response as expected at this length. COMA collapsed by iteration 100 (entropy 0.15, maxdamage
+~0.2): the policy follows the counterfactual advantage of a Q head that has not learned yet. The first NFSP
+run crashed on a reservoir bug (fixed in 0268d63) and was rerun.
