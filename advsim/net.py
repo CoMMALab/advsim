@@ -172,7 +172,7 @@ class Tempered(nn.Module):
 
 
 EXTRA_ARCHS = {4: 'net_seq.PolicySeq', 5: 'net_gnn.PolicyGNN', 6: 'net_opp.PolicyOpp', 7: 'net_mz.PolicyMZ',
-               8: 'net_moe.PolicyMoE'}
+               8: 'net_moe.PolicyMoE', 9: 'net_coma.PolicyCOMA', 10: 'net_mappo.PolicyMAPPO'}
 
 
 def extra_arch(arch: int) -> type:

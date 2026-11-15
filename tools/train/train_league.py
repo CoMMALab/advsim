@@ -49,10 +49,11 @@ from advsim.players import Baselines  # noqa: E402
 from league import BASE, NAMES, SELF, Evaluator, League, Runner, learner_mask  # noqa: E402,F401
 from league_targets import foe_action  # noqa: E402
 from algos import ALGOS, gae  # noqa: E402,F401
+from nfsp import NFSP  # noqa: E402
 import tb  # noqa: E402
 
 
-EXTRA = {'seq': 4, 'gnn': 5, 'opp': 6, 'mz': 7, 'moe': 8}  # --arch: net.EXTRA_ARCHS
+EXTRA = {'seq': 4, 'gnn': 5, 'opp': 6, 'mz': 7, 'moe': 8, 'coma': 9, 'mappo': 10}  # --arch: net.EXTRA_ARCHS
 
 
 class Stopwatch:
@@ -101,7 +102,7 @@ def main(argv=None) -> None:
     ap.add_argument('--save', default=None, help='the final network; with --checkpoint-every, also <stem>-<k>.npz')
     ap.add_argument('--checkpoint-every', type=int, default=0, help='save a numbered checkpoint every N iterations')
     ap.add_argument('--arch', default='tf', choices=['mlp', 'v2', 'tf', *EXTRA],
-                    help='seq, gnn, opp, mz, moe: the PolicyTF variants (advsim/net_<arch>.py)')
+                    help='seq, gnn, opp, mz, moe, coma, mappo: the PolicyTF variants (advsim/net_<arch>.py)')
     ap.add_argument('--history', type=int, default=8, help='seq, opp: frames in the window (the current one too)')
     ap.add_argument('--experts', type=int, default=4, help='moe: experts per layer')
     ap.add_argument('--tf-layers', type=int, default=3, help='tf: transformer layers (--token-dim is the width)')
@@ -125,6 +126,13 @@ def main(argv=None) -> None:
     ap.add_argument('--anneal', action='store_true', help='decay the learning rate linearly to 0 over the run')
     ap.add_argument('--init', default=None, help='start from this checkpoint (tag or .npz path) instead of from scratch')
     ap.add_argument('--layers', type=int, default=2, help='mlp: hidden layers')
+    ap.add_argument('--mmd-kl', type=float, default=0.05, help='mmd: weight of KL(policy || magnet)')
+    ap.add_argument('--magnet-every', type=int, default=50, help='mmd: iterations between magnet updates')
+    ap.add_argument('--nfsp-eta', type=float, default=0.0, help='NFSP (tools/train/nfsp.py): the share of games the '
+                    'best response plays (0: off); the average policy is what is saved and evaluated')
+    ap.add_argument('--nfsp-capacity', type=int, default=2_000_000, help='nfsp: reservoir rows')
+    ap.add_argument('--nfsp-steps', type=int, default=8, help='nfsp: average-policy steps per iteration')
+    ap.add_argument('--nfsp-lr', type=float, default=3e-4, help='nfsp: average-policy Adam rate')
     ap.add_argument('--opponent', default=None,
                     help='train only against this frozen opponent (a checkpoint tag of the same architecture as the '
                          'learner, normally with --init the same tag; or a baseline name): a best response, '
@@ -176,6 +184,13 @@ def main(argv=None) -> None:
     runner = Runner(model, args.compile)
     hist = History(B, model.HISTORY, dev) if getattr(model, 'HISTORY', 0) else None
     aux_keys = getattr(model, 'AUX_KEYS', None)
+    nfsp = NFSP(model, B, args.nfsp_eta, args.nfsp_capacity, args.nfsp_lr, args.compile,
+                torch.Generator(device=dev).manual_seed(args.seed + 1)) if args.nfsp_eta else None
+    if nfsp and args.init:  # the checkpoint is the average policy; the best response is beside it
+        init = players.checkpoint(args.init)
+        nfsp.avg.load_state_dict(net_.load(init, dev).state_dict())
+        model.load_state_dict(net_.load(init.with_name(init.stem + '_br.npz'), dev).state_dict())
+    agent = nfsp.avg if nfsp else model  # what is evaluated and saved
     evaluator = Evaluator(args.eval_games, dev, args.eval_seed, amp) if args.eval_every else None
     ref_path = players.checkpoint(args.eval_ref)
     ref = net_.load(ref_path, dev) if evaluator and ref_path.exists() else None
@@ -223,7 +238,7 @@ def main(argv=None) -> None:
                 act = dist.sample().view(B, 2)
                 logp = dist.log_prob(act.view(-1)).view(B, 2)
                 val = val.view(B, 2)
-                acts = act.clone()
+                acts = nfsp.act(obs, legal, act) if nfsp else act.clone()
                 foe = 1 - league.side
                 watch.lap('learner forward')
                 for k, s in league.groups():
@@ -236,6 +251,9 @@ def main(argv=None) -> None:
                 watch.lap('opponents')
                 tick += 1
                 mine = learner_mask(league.opp, league.side) & (legal.sum(-1) > 1)
+                if nfsp:  # PPO learns from the best response's own decisions, which also feed the reservoir
+                    mine = mine & nfsp.br
+                    nfsp.add(obs[mine], legal[mine], act[mine])
                 if args.opp_action:
                     buf['foe_act'].append(foe_action(env, acts, legal))
                 if aux_keys:
@@ -250,6 +268,8 @@ def main(argv=None) -> None:
                              ('rew', rew), ('done', done), ('trunc', trunc), ('mine', mine)):
                     buf[k].append(x)
                 league.draw(done | trunc)
+                if nfsp:
+                    nfsp.redraw(done | trunc)
                 watch.lap('bookkeeping')
             obs, mask = env.observe()
             if hist:
@@ -260,16 +280,25 @@ def main(argv=None) -> None:
         if aux_keys and 'next_obs' in aux_keys:  # the same slot's next decision, unless its game ended here
             buf['next_obs'] = torch.cat([buf['obs'][1:], obs[None].clone()])
             buf['next_live'] = ~(buf['done'] | buf['trunc'])[..., None].expand(-1, -1, 2)
+        if hasattr(model, 'central_value'):  # MAPPO-style: GAE on the centralized critic's values
+            with amp():
+                buf['val'] = torch.stack([model.central_value(o) for o in buf['obs']])
+                last_val = model.central_value(obs).reshape(B * 2)
+            buf['foe_obs'] = buf['obs'].flip(2)
         adv, ret, keep = algo.advantages(buf, last_val.view(B, 2))
 
         sel = (buf['mine'] & keep).reshape(-1)
         flat = {k: v.reshape(T * B * 2, *v.shape[3:])[sel] for k, v in buf.items()
-                if k in ('obs', 'legal', 'act', 'logp', 'foe_act', 'foe_raw', 'next_obs', 'next_live')}
+                if k in ('obs', 'legal', 'act', 'logp', 'foe_act', 'foe_raw', 'next_obs', 'next_live', 'foe_obs')}
         a, r_ = adv.reshape(-1)[sel], ret.reshape(-1)[sel]
         a = (a - a.mean()) / (a.std() + 1e-8)
         n = a.shape[0]
         watch.lap('gae')
         loss, ent = algo.update(net, opt, flat, a, r_, amp)
+        if nfsp:
+            sl = nfsp.train(args.nfsp_steps, args.minibatch, amp)
+            if it % args.log_every == 0:
+                print(f'nfsp: average-policy loss {sl:.3f}, reservoir {min(nfsp.seen, nfsp.cap):,}', flush=True)
         watch.lap('update')
         assert torch.isfinite(loss), 'a non-finite loss'
         assert not env.err.any(), 'an illegal action reached the engine'
@@ -288,12 +317,12 @@ def main(argv=None) -> None:
                 print('  time: ' + watch.report(), flush=True)
         last = it == args.iters - 1 or out_of_time
         if evaluator and (it % args.eval_every == args.eval_every - 1 or last):
-            model.eval()
+            agent.eval()
             row = {'iter': it + 1, 'minutes': round((time.time() - started) / 60, 2),
-                   'maxdamage': evaluator.score(model, 'maxdamage')}
+                   'maxdamage': evaluator.score(agent, 'maxdamage')}
             if ref is not None:
-                row[args.eval_ref] = evaluator.score(model, ref)
-            model.train()
+                row[args.eval_ref] = evaluator.score(agent, ref)
+            agent.train()
             curve.append(row)
             print('eval ' + '  '.join(f'{k} {v}' for k, v in row.items()), flush=True)
             if w:
@@ -303,13 +332,15 @@ def main(argv=None) -> None:
             if args.save:
                 stem = pathlib.Path(args.save)
                 fileio.write_text(stem.with_name(stem.stem + '_curve.jsonl'), ''.join(json.dumps(r) + '\n' for r in curve))
-                net_.save(model, stem.with_name(f'{stem.stem}-e{it + 1}.npz'))
+                net_.save(agent, stem.with_name(f'{stem.stem}-e{it + 1}.npz'))
         if args.save and (it % 100 == 99 or last):
-            net_.save(model, args.save)
+            net_.save(agent, args.save)
+            if nfsp:
+                net_.save(model, pathlib.Path(args.save).with_name(pathlib.Path(args.save).stem + '_br.npz'))
         if args.save and args.checkpoint_every and (it + 1) % args.checkpoint_every == 0:
             k = (it + 1) // 1000 if (it + 1) % 1000 == 0 else it + 1
             stem = pathlib.Path(args.save)
-            net_.save(model, stem.with_name(f'{stem.stem}-{k}{"k" if (it + 1) % 1000 == 0 else ""}.npz'))
+            net_.save(agent, stem.with_name(f'{stem.stem}-{k}{"k" if (it + 1) % 1000 == 0 else ""}.npz'))
         if out_of_time:
             break
     if w:

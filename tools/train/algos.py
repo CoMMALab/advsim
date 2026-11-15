@@ -17,6 +17,8 @@ what it learns from), and is added to `ALGOS`.
 """
 from __future__ import annotations
 
+import copy
+
 import torch
 import torch.nn as nn
 
@@ -75,12 +77,19 @@ class Algo:
                 aux_keys = getattr(net, 'AUX_KEYS', None)  # a network with its own auxiliary loss
                 if aux_keys is not None:
                     dist, v, extras = net(batch['obs'][i], batch['legal'][i], opp_action=True,
-                                          aux={k: batch[k][i] for k in aux_keys})
+                                          aux={k: ret[i] if k == 'ret' else batch[k][i] for k in aux_keys})
                 elif args.opp_action:
                     dist, v, extras = net(batch['obs'][i], batch['legal'][i], opp_action=True)
                 else:
                     dist, v = net(batch['obs'][i], batch['legal'][i])
-            pg = self.policy_loss(dist, batch, adv, i)
+            if aux_keys is not None and 'v' in extras:  # a centralized critic's value (MAPPO-style)
+                v = extras['v']
+            a_src = adv
+            if aux_keys is not None and 'adv' in extras:  # the network's own advantage (COMA-style)
+                cf = extras['adv'].float()
+                a_src = torch.empty_like(adv)
+                a_src[i] = (cf - cf.mean()) / (cf.std() + 1e-8)
+            pg = self.policy_loss(dist, batch, a_src, i)
             vf = ((v - ret[i]) ** 2).mean() if self.value_loss else 0.0
             if aux_keys is not None:
                 vf = vf + 2 * extras['aux']  # 0.5 * vf below: the auxiliary loss at weight 1
@@ -167,4 +176,36 @@ class Reinforce(Algo):
         return self.step(net, opt, batch, adv, ret, torch.arange(adv.shape[0], device=adv.device), amp)
 
 
-ALGOS = {cls.name: cls for cls in (PPO, A2C, Reinforce)}
+class MMD(PPO):
+    """Magnetic Mirror Descent (Sokota et al. 2023) on PPO's update: the clipped
+    objective plus `--mmd-kl` * KL(policy || magnet), where the magnet is a frozen
+    copy of the policy, moved to the current one every `--magnet-every`
+    iterations. With the entropy bonus this is MMD's regularized step, which
+    converges toward a (regularized) equilibrium in two-player zero-sum games
+    where plain self-play may cycle."""
+
+    name = 'mmd'
+
+    def __init__(self, args) -> None:
+        super().__init__(args)
+        self.magnet, self.iters = None, 0
+
+    def update(self, net, opt, batch, adv, ret, amp):
+        if self.iters % self.args.magnet_every == 0:
+            self.magnet = copy.deepcopy(getattr(net, '_orig_mod', net)).eval()
+            for p in self.magnet.parameters():
+                p.requires_grad_(False)
+        self.iters += 1
+        with torch.no_grad(), amp():  # once per update, not once per epoch
+            chunk = self.args.micro or len(adv)
+            self.magnet_logits = torch.cat([self.magnet(batch['obs'][c:c + chunk], batch['legal'][c:c + chunk])[0].logits
+                                            for c in range(0, len(adv), chunk)])
+        return super().update(net, opt, batch, adv, ret, amp)
+
+    def policy_loss(self, dist, batch, adv, i):
+        magnet = torch.distributions.Categorical(logits=self.magnet_logits[i])
+        kl = torch.distributions.kl_divergence(dist, magnet).mean()
+        return super().policy_loss(dist, batch, adv, i) + self.args.mmd_kl * kl
+
+
+ALGOS = {cls.name: cls for cls in (PPO, A2C, Reinforce, MMD)}

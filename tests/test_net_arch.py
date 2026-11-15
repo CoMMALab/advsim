@@ -1,4 +1,4 @@
-"""The PolicyTF variants (seq, gnn, opp, mz, moe): each reads real observations,
+"""The PolicyTF variants (seq, gnn, opp, mz, moe, coma, mappo): each reads real observations,
 alone and as a history window, masks illegal actions, trains its auxiliary
 loss, and loads back as the same function; the history window resets on a new game."""
 import pytest
@@ -9,7 +9,8 @@ from advsim.history import TURN, History  # noqa: E402
 from test_net import observations  # noqa: E402
 
 ARGS = {4: (32, 2, 2, False, True, False, 4), 5: (32, 2, 2, False, True, False), 6: (32, 2, 2, False, True, False, 4),
-        7: (32, 2, 2, False, True, False), 8: (32, 2, 2, True, True, False, 3)}
+        7: (32, 2, 2, False, True, False), 8: (32, 2, 2, True, True, False, 3), 9: (32, 2, 2, True, True, False),
+        10: (32, 2, 2, False, True, False)}
 
 
 @pytest.mark.parametrize('arch', sorted(ARGS))
@@ -28,7 +29,7 @@ def test_variant(arch, tmp_path):
     if keys is not None:
         n = len(obs)
         aux = {'act': dist.sample(), 'foe_raw': torch.randint(0, 12, (n,)), 'next_obs': obs.flip(0),
-               'next_live': torch.rand(n) < 0.7}
+               'next_live': torch.rand(n) < 0.7, 'ret': torch.rand(n) * 2 - 1, 'foe_obs': obs.flip(0)}
         _, _, extras = net.train()(obs, legal, opp_action=True, aux={k_: aux[k_] for k_ in keys})
         assert torch.isfinite(extras['aux'])
         extras['aux'].backward()
