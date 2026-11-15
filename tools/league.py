@@ -39,6 +39,7 @@ class League:
         self.snap_wr = torch.full((pool,), 0.5, device=device)
         self.opp = torch.full((B,), SELF, dtype=torch.long, device=device)
         self.side = torch.zeros(B, dtype=torch.long, device=device)
+        self.base_weight = torch.ones(len(NAMES), device=device)  # only(): one baseline
         self.draw(torch.ones(B, dtype=torch.bool, device=device))
 
     def draw(self, which: torch.Tensor) -> None:
@@ -53,11 +54,16 @@ class League:
         if self.pool:
             k = torch.multinomial(pfsp(self.snap_wr[:len(self.pool)]), B, replacement=True, generator=self.gen)
             opp = torch.where(kind == 1, k, opp)
-        b = torch.multinomial(pfsp(self.base_wr), B, replacement=True, generator=self.gen)
+        b = torch.multinomial(pfsp(self.base_wr) * self.base_weight, B, replacement=True, generator=self.gen)
         opp = torch.where(kind == 2, BASE + b, opp)
         self.opp = torch.where(which, opp, self.opp)
         side = torch.randint(0, 2, (B,), device=self.device, generator=self.gen)
         self.side = torch.where(which, side, self.side)
+
+    def only_baseline(self, name: str) -> None:
+        """Every baseline game is against `name`."""
+        self.base_weight.zero_()
+        self.base_weight[NAMES.index(name)] = 1
 
     def snapshot(self, net: nn.Module) -> None:
         """Keep the learner's weights; a snapshot plays through `Runner`."""
@@ -126,9 +132,10 @@ class Evaluator:
         self.log = wp.zeros((games, 1), dtype=wp.uint32, device=device)
 
     @torch.no_grad()
-    def score(self, net, opponent, max_decisions: int = 1000) -> float:
+    def score(self, net, opponent, max_decisions: int = 1000, per_game: bool = False):
         """`opponent` is a baseline name or a network. Games still going at
-        the cap count as ties."""
+        the cap count as ties. The mean score, or with `per_game` each game's
+        [G] (mirrored couples are games 2k and 2k+1)."""
         env, G, dev = self.env, self.games, self.device
         env.reset(seed=self.seed)
         players.mirror_couples(env, G)
@@ -164,4 +171,5 @@ class Evaluator:
         res = result.long()
         won = torch.where(mine == 0, res == 1, res == 2).float()
         lost = torch.where(mine == 0, res == 2, res == 1).float()
-        return float((won + (1 - won - lost) * 0.5).mean())
+        scores = won + (1 - won - lost) * 0.5
+        return scores if per_game else float(scores.mean())

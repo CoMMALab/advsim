@@ -125,6 +125,10 @@ def main(argv=None) -> None:
     ap.add_argument('--anneal', action='store_true', help='decay the learning rate linearly to 0 over the run')
     ap.add_argument('--init', default=None, help='start from this checkpoint (tag or .npz path) instead of from scratch')
     ap.add_argument('--layers', type=int, default=2, help='mlp: hidden layers')
+    ap.add_argument('--opponent', default=None,
+                    help='train only against this frozen opponent (a checkpoint tag of the same architecture as the '
+                         'learner, normally with --init the same tag; or a baseline name): a best response, '
+                         'for tools/exploit.py')
     ap.add_argument('--log-every', type=int, default=10, help='iterations between log lines')
     ap.add_argument('--tb', default=str(tb.RUNS), help="TensorBoard logdir; the run is the --save stem ('': off)")
     args = ap.parse_args(argv)
@@ -182,7 +186,16 @@ def main(argv=None) -> None:
     watch = Stopwatch(args.profile, cuda)
     opt = torch.optim.Adam(net.parameters(), lr=args.lr)
     algo = ALGOS[args.algo](args)
+    if args.opponent in NAMES:
+        args.mix = '0,0,1'
+    elif args.opponent:
+        args.mix, args.snapshot_every = '0,1,0', 1 << 62
     league = League(B, [float(x) for x in args.mix.split(',')], args.pool, dev, gen)
+    if args.opponent in NAMES:
+        league.only_baseline(args.opponent)
+    elif args.opponent:
+        league.snapshot(net_.load(players.checkpoint(args.opponent), dev))
+        league.draw(torch.ones(B, dtype=torch.bool, device=dev))
     slots = torch.arange(B, device=dev)
     tick = 0
     w = tb.writer(args.tb, tb.run_name(args.save, args.algo)) if args.tb else None
