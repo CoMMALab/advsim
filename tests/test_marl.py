@@ -27,3 +27,15 @@ def test_nfsp_saves_both_and_resumes(tmp_path):
     tl.main(TINY + ['--nfsp-eta', '0.5', '--nfsp-capacity', '64', '--init', str(first), '--lr', '1e-4',
                     '--save', str(tmp_path / 'm.npz')])
     assert (tmp_path / 'm_br.npz').exists()
+
+
+def test_reservoir_keeps_whole_rows():
+    import torch.nn as nn
+    from nfsp import NFSP
+    gen = torch.Generator().manual_seed(0)
+    r = NFSP(nn.Linear(1, 1), 4, 0.5, 64, 1e-3, False, gen)
+    for k in range(50):
+        n = 40
+        v = torch.arange(n) + 1000 * k
+        r.add(v[:, None].repeat(1, 8).to(torch.int32), torch.ones(n, 12, dtype=torch.bool), v)
+    assert (r.r_obs == r.r_act[:, None]).all(), 'every stored row is one decision, never a mix'

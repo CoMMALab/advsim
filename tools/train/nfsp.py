@@ -58,7 +58,14 @@ class NFSP:
         t = self.seen + torch.arange(n, device=obs.device)
         slot = torch.where(t < self.cap, t, torch.randint(0, self.cap, (n,), device=obs.device, generator=self.gen))
         keep = (t < self.cap) | (torch.rand(n, device=obs.device, generator=self.gen) * (t + 1) < self.cap)
-        self.r_obs[slot[keep]], self.r_legal[slot[keep]], self.r_act[slot[keep]] = obs[keep], legal[keep], act[keep].long()
+        slot, src = slot[keep], torch.arange(n, device=obs.device)[keep]
+        # Two rows drawn for one slot: index_put picks a winner per element, so whole rows can mix into
+        # impossible observations. Pick one source row per slot first, then copy rows.
+        owner = torch.full((self.cap,), -1, dtype=torch.long, device=obs.device)
+        owner[slot] = src
+        slot = slot[owner[slot] == src]
+        src = owner[slot]
+        self.r_obs[slot], self.r_legal[slot], self.r_act[slot] = obs[src], legal[src], act[src].long()
         self.seen += n
 
     def train(self, steps: int, batch: int, amp) -> float:
